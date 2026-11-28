@@ -1,0 +1,83 @@
+name: build-turnip
+on:
+  workflow_dispatch:
+    inputs:
+      mesa_ref:
+        description: 'Mesa tag or branch'
+        default: 'mesa-24.1.0'
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y meson ninja-build pkg-config python3-mako python3-yaml python3-ply glslang-tools flex bison patchelf zip unzip curl
+      - name: Get NDK
+        run: |
+          curl -sL -o ndk.zip https://dl.google.com/android/repository/android-ndk-r25c-linux.zip
+          unzip -q ndk.zip
+      - name: Get Mesa source
+        env:
+          MESA_REF: ${{ inputs.mesa_ref }}
+        run: |
+          git clone --depth 1 --branch "$MESA_REF" https://gitlab.freedesktop.org/mesa/mesa.git mesa
+          git -C mesa log -1 --format=%H > mesa_commit.txt
+          cat mesa_commit.txt
+      - name: Apply patches
+        run: |
+          cd mesa
+          for p in ../patches/*.patch; do
+            [ -e "$p" ] || continue
+            echo "applying $p"
+            git apply "$p"
+          done
+      - name: Build
+        run: |
+          NDK=$PWD/android-ndk-r25c/toolchains/llvm/prebuilt/linux-x86_64/bin
+          cat > cross.txt <<CROSSEND
+          [binaries]
+          ar = '$NDK/llvm-ar'
+          c = '$NDK/aarch64-linux-android30-clang'
+          cpp = '$NDK/aarch64-linux-android30-clang++'
+          strip = '$NDK/llvm-strip'
+          pkg-config = ['env', 'PKG_CONFIG_LIBDIR=/nonexistent', '/usr/bin/pkg-config']
+          [host_machine]
+          system = 'android'
+          cpu_family = 'aarch64'
+          cpu = 'armv8'
+          endian = 'little'
+          CROSSEND
+          cd mesa
+          meson setup build --cross-file ../cross.txt -Dbuildtype=release -Dplatforms=android -Dplatform-sdk-version=30 -Dandroid-stub=true -Dandroid-libbacktrace=disabled -Dgallium-drivers= -Dvulkan-drivers=freedreno -Dfreedreno-kmds=kgsl -Degl=disabled
+          ninja -C build
+      - name: Package
+        run: |
+          mkdir pkg
+          cp mesa/build/src/freedreno/vulkan/libvulkan_freedreno.so pkg/vulkan.ad07XX.so
+          patchelf --set-soname vulkan.ad07XX.so pkg/vulkan.ad07XX.so
+          VER=$(cat mesa/VERSION)
+          SHORT=$(cut -c1-10 mesa_commit.txt)
+          cat > pkg/meta.json <<METAEND
+          {
+            "schemaVersion": 1,
+            "name": "Turnip $VER a619 test",
+            "description": "Mesa $VER git-$SHORT built for Adreno 619",
+            "author": "Asiacell0099",
+            "packageVersion": "1",
+            "vendor": "Mesa",
+            "driverVersion": "Mesa $VER",
+            "minApi": 27,
+            "libraryName": "vulkan.ad07XX.so"
+          }
+          METAEND
+          readelf -d pkg/vulkan.ad07XX.so | grep SONAME
+          strings pkg/vulkan.ad07XX.so | grep -E "^Mesa [0-9]" | head -3
+          cd pkg && zip ../Turnip-a619-test.zip meta.json vulkan.ad07XX.so
+      - uses: actions/upload-artifact@v4
+        with:
+          name: turnip-a619
+          path: |
+            Turnip-a619-test.zip
+            mesa_commit.txt
